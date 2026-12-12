@@ -15,6 +15,10 @@ again. Nothing is encrypted, so this is for a network one trusts, as a home netw
                                         <-   {"t":"welcome"} or {"t":"denied"}
                                         <-   {"t":"state",...}               whenever it changes
     {"t":"volume","type","id","value"}  ->   and "mute", "route", "app_volume", "app_mute"
+    ...                                 ->   and what else the mixer's window does, see _commands
+                                        <-   {"t":"result","ok","error"}      after "device_*"
+    {"t":"list_hardware","kind"}        ->
+                                        <-   {"t":"hardware","kind","devices"}
     {"t":"audio","on","port"}           ->
                                         <-   {"t":"audio","on","mic_port",...}
 
@@ -33,7 +37,11 @@ import secrets
 
 from gi.repository import GLib
 
-from neomixer.scripts import pmctl, pw_phone
+from neomixer.scripts import pmctl, pw_eq, pw_phone
+from neomixer.schemas import pulse_mappings
+from neomixer.model.eq_model import PRESETS as EQ_PRESETS
+from neomixer.model.effects_model import PRESETS as EFFECT_PRESETS
+from neomixer.model.device_model import DeviceModel
 from neomixer.settings import VERSION
 from neomixer.model.remote_model import RemotePhone
 from neomixer.model.signal_model import SignalModel
@@ -57,12 +65,21 @@ DEVICE_ORDER = ('hi', 'vi', 'a', 'b')
 INPUT_TYPES = ('hi', 'vi')
 OUTPUT_TYPES = ('a', 'b')
 APP_TYPES = ('sink_input', 'source_output')
+MAX_NAME = 64
 
 # What the phone's two devices are in the mixer: (name, strip name, sound server type, channels, positions)
 PHONE_DEVICES = (
     (pw_phone.SINK_NAME, 'Phone', 'sink', pw_phone.SINK_CHANNELS, ['FL', 'FR']),
     (pw_phone.SOURCE_NAME, 'Phone Mic', 'source', pw_phone.SOURCE_CHANNELS, ['MONO']),
 )
+
+
+# A phone waits for the answer to these, also when they fail
+ANSWERED = ('device_new', 'device_edit', 'device_remove')
+
+
+def _no_constant(name):
+    raise ValueError(f'{name} is no number')
 
 
 def answer_to(secret: str, nonce: str) -> str:
@@ -135,12 +152,25 @@ class RemoteController(SignalModel):
         self._discovery = None
         self._sources = []
         self._state_source = None
+        self._loudness = pw_eq.has_loudness_meter()
         self._commands = {
             'volume': self._on_volume,
             'mute': self._on_mute,
             'route': self._on_route,
             'app_volume': self._on_app_volume,
             'app_mute': self._on_app_mute,
+            'primary': self._on_primary,
+            'hold': self._on_hold,
+            'route_volume': self._on_route_volume,
+            'loopback': self._on_loopback,
+            'app_device': self._on_app_device,
+            'app_forget': self._on_app_forget,
+            'fx': self._on_fx,
+            'preset': self._on_preset,
+            'list_hardware': self._on_list_hardware,
+            'device_new': self._on_device_new,
+            'device_edit': self._on_device_edit,
+            'device_remove': self._on_device_remove,
             'audio': self._on_audio,
             'ping': self._on_ping,
         }
@@ -364,7 +394,8 @@ class RemoteController(SignalModel):
     #
     def handle_line(self, client, line):
         try:
-            message = json.loads(line)
+            # NaN and Infinity would pass every clamp
+            message = json.loads(line, parse_constant=_no_constant)
             kind = message['t']
         except (ValueError, KeyError, TypeError):
             return
@@ -378,9 +409,16 @@ class RemoteController(SignalModel):
             return
         try:
             handler(client, message)
-        except (KeyError, TypeError, ValueError, AttributeError):
+        except (KeyError, IndexError, TypeError, ValueError, AttributeError, OverflowError):
             # A device that is gone since the phone's last state, or a message that makes no sense
             LOG.debug('Ignoring %s from %s', message, client.name)
+            if kind in ANSWERED:
+                self._result(client, 'invalid')
+        except Exception:
+            # Out of a GLib watch it would end the phone's reading
+            LOG.exception('Could not do %s for %s', kind, client.name)
+            if kind in ANSWERED:
+                self._result(client, 'failed')
 
     def _handshake(self, client, kind, message):
         if kind == 'hello':
@@ -463,6 +501,141 @@ class RemoteController(SignalModel):
     def _on_app_mute(self, _client, message):
         self.mixer.apply_app_mute(str(message['app_type']), str(message['key']), bool(message['value']))
 
+    def _on_primary(self, _client, message):
+        self.mixer.apply_primary(*self._device_of(message))
+
+    def _on_hold(self, _client, message):
+        self.mixer.apply_hold_primary(*self._device_of(message), bool(message['value']))
+
+    def _route_of(self, message):
+        input_type, output_type = str(message['in_type']), str(message['out_type'])
+        if input_type not in INPUT_TYPES or output_type not in OUTPUT_TYPES:
+            raise ValueError('Not a route')
+        return input_type, str(message['in_id']), output_type, str(message['out_id'])
+
+    def _on_route_volume(self, _client, message):
+        volume = min(max(int(message['value']), 0), MAX_VOLUME)
+        self.mixer.apply_route_volume(*self._route_of(message), volume)
+
+    def _on_loopback(self, _client, message):
+        self.mixer.apply_use_loopback(*self._route_of(message), bool(message['value']))
+
+    def _on_app_device(self, _client, message):
+        self.mixer.apply_app_device(str(message['app_type']), str(message['key']), str(message['device']))
+
+    def _on_app_forget(self, _client, message):
+        self.mixer.apply_app_forget(str(message['app_type']), str(message['key']))
+
+    def _on_fx(self, _client, message):
+        changes = {key: message[key] for key in ('bypass', 'eq', 'effects') if key in message}
+        self.mixer.apply_effects(*self._device_of(message), changes)
+
+    def _on_preset(self, _client, message):
+        self.mixer.apply_preset(*self._device_of(message), str(message['kind']), str(message['name']))
+
+    def _device_of(self, message):
+        device_type, device_id = str(message['type']), str(message['id'])
+        # raises KeyError for one that is gone
+        self.device_repository.get_devices_by_type(device_type)[device_id]
+        return device_type, device_id
+
+    def _on_list_hardware(self, client, message):
+        '''The sound cards a hardware strip can be: "kind" a for outputs, hi for inputs.'''
+        kind = str(message.get('kind'))
+        try:
+            devices = [
+                {'name': device.name, 'description': device.description, 'channels': device.channel_list}
+                for device in self._hardware(kind)
+            ] if kind in ('a', 'hi') else []
+        except Exception:
+            # The phone's dialog waits for an answer, an empty list is one
+            LOG.exception('Could not list the sound cards for the phone')
+            devices = []
+        self._send(client, {'t': 'hardware', 'kind': kind, 'devices': devices})
+
+    def _hardware(self, kind):
+        pa_type = 'sink' if kind == 'a' else 'source'
+        return [DeviceModel.pa_to_device_model(device, pa_type) for device in pmctl.list_devices(pa_type)]
+
+    def _device_schema(self, kind, message, current=None):
+        '''
+        What the mixer's device settings would give for what a phone filled in, as their
+        to_schema() does. A sound card uses all its channels.
+        '''
+        nick = str(message.get('nick', '')).strip()[:MAX_NAME]
+        if not nick:
+            raise ValueError('No nick')
+        pa_type = 'sink' if kind in ('a', 'vi') else 'source'
+
+        if kind in ('vi', 'b'):
+            name = str(message.get('name', current.name if current else '')).strip()[:MAX_NAME]
+            map_name = message.get('channel_map')
+            if map_name is None and current is not None:
+                channel_list = list(current.channel_list)
+            else:
+                channel_list = pulse_mappings.CHANNEL_MAPS[str(map_name or 'Stereo')]
+            if not name or any(char.isspace() for char in name):
+                raise ValueError('No name')
+            return {
+                'name': name, 'description': nick, 'nick': nick,
+                'external': bool(message.get('external', current.external if current else False)),
+                'channels': len(channel_list), 'channel_list': list(channel_list),
+                'selected_channels': [True] * len(channel_list), 'volume': [100] * len(channel_list),
+                'device_type': pa_type, 'device_class': 'virtual',
+            }
+
+        if current is not None and 'device' not in message:
+            schema = {key: getattr(current, key) for key in (
+                'name', 'description', 'external', 'channels', 'channel_list', 'selected_channels', 'volume')}
+            schema.update(nick=nick, device_type=pa_type, device_class='hardware')
+            return schema
+
+        wanted = str(message['device'])
+        card = next(device for device in self._hardware(kind) if device.name == wanted)
+        return {
+            'name': card.name, 'description': card.description, 'nick': nick, 'external': False,
+            'channels': card.channels, 'channel_list': list(card.channel_list),
+            'selected_channels': [True] * card.channels, 'volume': list(card.volume),
+            'device_type': pa_type, 'device_class': 'hardware',
+        }
+
+    def _result(self, client, error):
+        error = error or ''
+        self._send(client, {'t': 'result', 'ok': not error, 'error': error})
+
+    def _on_device_new(self, client, message):
+        kind = str(message.get('kind'))
+        if kind not in DEVICE_ORDER:
+            self._result(client, 'invalid')
+            return
+        try:
+            schema = self._device_schema(kind, message)
+        except (KeyError, ValueError, StopIteration):
+            self._result(client, 'invalid')
+            return
+        self._result(client, self.mixer.apply_device_new(schema))
+
+    def _on_device_edit(self, client, message):
+        device_type, device_id = self._device_of(message)
+        device = self.device_repository.get_device(device_type, device_id)
+        if device.name in pw_phone.NODE_NAMES:
+            self._result(client, 'phone')
+            return
+        try:
+            schema = self._device_schema(device_type, message, device)
+        except (KeyError, ValueError, StopIteration):
+            self._result(client, 'invalid')
+            return
+        self._result(client, self.mixer.apply_device_change(device_type, device_id, schema))
+
+    def _on_device_remove(self, client, message):
+        device_type, device_id = self._device_of(message)
+        if self.device_repository.get_device(device_type, device_id).name in pw_phone.NODE_NAMES:
+            self._result(client, 'phone')
+            return
+        self.mixer.apply_device_remove(device_type, device_id)
+        self._result(client, '')
+
     #
     # # State
     #
@@ -485,17 +658,36 @@ class RemoteController(SignalModel):
                     'mute': bool(device.mute),
                     'present': bool(device.present and not device.init_failed),
                 }
+                strip.update({
+                    'primary': bool(device.primary),
+                    # Hardware has no star in the mixer: the sound server picks among it
+                    'can_default': device.primary is not None,
+                    'hold': bool(device.hold_primary),
+                    'device_name': device.name,
+                    'description': device.description,
+                    'external': bool(device.external),
+                    'channels': list(device.channel_list),
+                    'fx': {
+                        'bypass': bool(device.effects.bypass),
+                        'eq': device.eq.model_dump(),
+                        'effects': device.effects.model_dump(exclude={'bypass'}),
+                    },
+                })
                 if device.name in pw_phone.NODE_NAMES:
                     strip['phone'] = True
                 if device_type in OUTPUT_TYPES:
                     strip['tag'] = f'{device_type.upper()}{position + 1}'
                 else:
-                    strip['routes'] = [
-                        f'{output_type}{output_id}'
+                    connections = [
+                        (f'{output_type}{output_id}', device.connections[output_type].get(output_id))
                         for output_type in OUTPUT_TYPES
                         for output_id, _device in ordered[output_type]
-                        if (connection := device.connections[output_type].get(output_id)) is not None and connection.state
                     ]
+                    strip['routes'] = [key for key, connection in connections if connection is not None and connection.state]
+                    strip['route_settings'] = {
+                        key: {'volume': connection.route_volume, 'loopback': bool(connection.use_loopback)}
+                        for key, connection in connections if connection is not None
+                    }
                 strips.append(strip)
 
         apps = [
@@ -506,12 +698,26 @@ class RemoteController(SignalModel):
                 'volume': int(entry.volume),
                 'mute': bool(entry.mute),
                 'state': entry.state,
+                'device': entry.device,
+                'movable': bool(entry.movable),
             }
             for app_type in APP_TYPES
             for entry in sorted(self.app_registry.entries[app_type].values(), key=lambda entry: entry.label.lower())
         ]
 
-        return {'t': 'state', 'strips': strips, 'apps': apps}
+        return {
+            't': 'state', 'strips': strips, 'apps': apps, 'targets': self._app_targets(ordered),
+            'eq_presets': list(EQ_PRESETS), 'fx_presets': list(EFFECT_PRESETS),
+            'channel_maps': list(pulse_mappings.CHANNEL_MAPS), 'loudness': self._loudness,
+        }
+
+    @staticmethod
+    def _app_targets(ordered):
+        '''What a program can be moved to, as its selector in the mixer offers it. '' is the default.'''
+        playing = [['', '']] + [[device.nick, device.name] for device_type in ('vi', 'a') for _id, device in ordered[device_type]]
+        recording = [['', '']] + [[device.nick, device.name + '.monitor'] for _id, device in ordered['vi']]
+        recording += [[device.nick, device.name] for device_type in ('hi', 'b') for _id, device in ordered[device_type]]
+        return {'sink_input': playing, 'source_output': recording}
 
     def _schedule_state(self):
         '''The state is compared only while a phone is there to see it.'''

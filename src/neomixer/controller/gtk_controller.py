@@ -24,7 +24,9 @@ from neomixer.clients.gtk.widgets.device.device_widget import DeviceWidget
 from neomixer.clients.gtk.widgets.app.app_widget import AppWidget
 from neomixer.clients.gtk.widgets.app.app_dropdown import AppDropDown
 from neomixer.clients.gtk.widgets.eq.effects_window import EffectsWindow
-from neomixer.scripts import pw_eq
+from neomixer.scripts import pw_eq, pw_phone
+from neomixer.model.eq_model import EqModel, PRESETS as EQ_PRESETS
+from neomixer.model.effects_model import EffectsModel, EFFECT_NAMES, PRESETS as EFFECT_PRESETS
 from neomixer.clients.gtk.widgets.spectrum_window import SpectrumWindow
 from neomixer.utils.spectrum import monitor_name
 from neomixer.clients.gtk.widgets.welcome_window import WelcomeWindow
@@ -724,6 +726,102 @@ class GtkController(SignalModel):
 
     def apply_app_mute(self, app_type, key, state):
         self.content.app_cards[(app_type, key)].mute_widget.set_active(state)
+
+    def apply_primary(self, device_type, device_id):
+        # Only a strip with the star can be the default, see DeviceWidget
+        if self.device_repository.get_device(device_type, device_id).primary is not None:
+            self.set_primary(None, device_type, device_id)
+
+    def apply_hold_primary(self, device_type, device_id, state):
+        if self.device_repository.get_device(device_type, device_id).primary is not None:
+            self.set_hold_primary(None, state, device_type, device_id)
+
+    def _route_popover(self, input_type, input_id, output_type, output_id):
+        widget = self.content.device_box[input_type].widgets[input_id]
+        return widget.connections_widgets[output_type].widgets[output_id].popover
+
+    def apply_route_volume(self, input_type, input_id, output_type, output_id, volume):
+        self._route_popover(input_type, input_id, output_type, output_id).route_volume_scale.set_value(volume)
+
+    def apply_use_loopback(self, input_type, input_id, output_type, output_id, state):
+        self._route_popover(input_type, input_id, output_type, output_id).loopback_check.set_active(state)
+
+    def apply_app_device(self, app_type, key, device_name):
+        '''Only what the program's own selector offers, and only for a program that can be moved.'''
+        card = self.content.app_cards[(app_type, key)]
+        if not card.entry.movable or (device_name and not card.combobox.has_device(device_name)):
+            return
+        card.combobox.set_active_device(device_name)
+
+    def apply_app_forget(self, app_type, key):
+        card = self.content.app_cards[(app_type, key)]
+        if card.entry.state == 'offline':
+            self.forget_app(None, app_type, key)
+
+    def apply_effects(self, device_type, device_id, changes):
+        '''
+        "changes" has any of "bypass", "eq" (an EqModel's fields) and "effects" (an EffectsModel's
+        fields). The models are changed in place: an open effects window shows them.
+        '''
+        device_model = self.device_repository.get_device(device_type, device_id)
+        effects = device_model.effects
+        # Both are checked before either changes: a half applied change would not reach the filter
+        eq = EqModel.model_validate(changes['eq']) if 'eq' in changes else None
+        new = EffectsModel.model_validate(changes['effects']) if 'effects' in changes else None
+        if eq is not None and len(eq.bands) != len(device_model.eq.bands):
+            raise ValueError('The EQ has another number of bands')
+        if eq is not None:
+            device_model.eq.enabled = eq.enabled
+            device_model.eq.preamp = eq.preamp
+            device_model.eq.bands = eq.bands
+            device_model.eq.preset = eq.preset
+        if new is not None:
+            switched_on = set(new.enabled_names()) - set(effects.enabled_names())
+            bypass = new.bypass if 'bypass' in changes['effects'] else effects.bypass
+            for name in EFFECT_NAMES:
+                setattr(effects, name, getattr(new, name))
+            # As in the effects window: switching one on while all are off would do nothing that can be heard
+            effects.bypass = bypass and not switched_on
+        if 'bypass' in changes:
+            effects.bypass = bool(changes['bypass'])
+        self._effects_edited(device_type, device_id)
+
+    def apply_preset(self, device_type, device_id, kind, name):
+        '''An EQ preset ("kind" eq) or one of the effects ("kind" effects), as the effects window has them.'''
+        device_model = self.device_repository.get_device(device_type, device_id)
+        if kind == 'eq' and name in EQ_PRESETS:
+            device_model.eq.apply_preset(name)
+        elif kind == 'effects' and name in EFFECT_PRESETS:
+            device_model.effects.apply_preset(name)
+            device_model.effects.bypass = False
+        else:
+            return
+        self._effects_edited(device_type, device_id)
+
+    def _effects_edited(self, device_type, device_id):
+        window = self.effects_windows.get((device_type, device_id))
+        if window is not None:
+            window.refresh()
+        self._on_effects_changed(None, device_type, device_id)
+
+    def apply_device_new(self, schema):
+        '''Returns why the device was not made, '' when it was.'''
+        if self._name_taken(schema):
+            return 'name_taken'
+        self.emit('device_new', schema)
+        return ''
+
+    def apply_device_change(self, device_type, device_id, schema):
+        if self._name_taken(schema, self.device_repository.get_device(device_type, device_id)):
+            return 'name_taken'
+        self.emit('device_change', schema, device_type, device_id)
+        return ''
+
+    def apply_device_remove(self, device_type, device_id):
+        device_model = self.device_repository.get_device(device_type, device_id)
+        # A phone's devices leave with the last phone that was allowed, see RemoteController
+        if device_model.name not in pw_phone.NODE_NAMES:
+            self.device_remove(None, device_type, device_id)
 
     def connection_settings_hijack(self, device_widget, output_type, output_id, input_type, input_id):
         '''

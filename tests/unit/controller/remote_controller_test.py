@@ -55,8 +55,8 @@ def _device(name, device_type='sink', device_class='virtual', **kwargs):
                        channel_list=['FL', 'FR'], selected_channels=[True, True], **kwargs)
 
 
-def _entry(key, label, state='active', volume=80, mute=False):
-    return SimpleNamespace(key=key, label=label, state=state, volume=volume, mute=mute)
+def _entry(key, label, state='active', volume=80, mute=False, device='', movable=True):
+    return SimpleNamespace(key=key, label=label, state=state, volume=volume, mute=mute, device=device, movable=movable)
 
 
 @pytest.fixture
@@ -286,6 +286,127 @@ def test_commands_reach_the_mixer(remote):
         ('apply_app_volume', 'sink_input', 'firefox', 30),
         ('apply_app_mute', 'sink_input', 'firefox', True),
     ]
+
+
+def test_everything_else_the_mixer_window_does_reaches_it_too(remote):
+    client = _welcomed(remote)
+    _say(remote, client, t='primary', type='a', id='2')
+    _say(remote, client, t='hold', type='vi', id='1', value=True)
+    _say(remote, client, t='route_volume', in_type='vi', in_id='1', out_type='a', out_id='2', value=400)
+    _say(remote, client, t='loopback', in_type='hi', in_id='1', out_type='b', out_id='1', value=True)
+    _say(remote, client, t='app_device', app_type='sink_input', key='firefox', device='Main')
+    _say(remote, client, t='app_forget', app_type='sink_input', key='mpv')
+    _say(remote, client, t='fx', type='vi', id='1', bypass=True, ignored=1)
+    _say(remote, client, t='preset', type='hi', id='1', kind='effects', name='Voice')
+
+    assert remote.mixer.calls == [
+        ('apply_primary', 'a', '2'),
+        ('apply_hold_primary', 'vi', '1', True),
+        ('apply_route_volume', 'vi', '1', 'a', '2', 153),
+        ('apply_use_loopback', 'hi', '1', 'b', '1', True),
+        ('apply_app_device', 'sink_input', 'firefox', 'Main'),
+        ('apply_app_forget', 'sink_input', 'mpv'),
+        ('apply_effects', 'vi', '1', {'bypass': True}),
+        ('apply_preset', 'hi', '1', 'effects', 'Voice'),
+    ]
+
+
+def test_a_command_for_a_strip_that_is_gone_is_not_passed_on(remote):
+    client = _welcomed(remote)
+    _say(remote, client, t='primary', type='a', id='99')
+    _say(remote, client, t='fx', type='nope', id='1', bypass=True)
+    assert remote.mixer.calls == [] and client in remote.clients
+
+
+def test_a_virtual_device_is_made_from_its_name_and_channel_map(remote):
+    client = _welcomed(remote)
+    answer = _say(remote, client, t='device_new', kind='b', nick='Stream 2', name='stream2', channel_map='Mono')
+    assert answer == [{'t': 'result', 'ok': True, 'error': ''}]
+    (_name, schema), = [call[:2] for call in remote.mixer.calls]
+    assert schema['name'] == 'stream2' and schema['nick'] == 'Stream 2'
+    assert schema['device_type'] == 'source' and schema['device_class'] == 'virtual'
+    assert schema['channel_list'] == ['MONO'] and schema['channels'] == 1 and schema['volume'] == [100]
+
+
+def test_a_device_without_a_usable_name_is_refused(remote):
+    client = _welcomed(remote)
+    assert _say(remote, client, t='device_new', kind='vi', nick='', name='x')[0]['error'] == 'invalid'
+    assert _say(remote, client, t='device_new', kind='vi', nick='X', name='has space')[0]['error'] == 'invalid'
+    assert _say(remote, client, t='device_new', kind='vi', nick='X', name='x', channel_map='Nope')[0]['error'] == 'invalid'
+    assert remote.mixer.calls == []
+
+
+def test_a_sound_card_strip_is_made_from_the_card(remote):
+    card = DeviceModel(name='alsa_output.usb', description='USB DAC', device_type='sink', device_class='hardware',
+                       channels=2, channel_list=['FL', 'FR'], selected_channels=[True, True], volume=[80, 80])
+    remote._hardware = lambda kind: [card]
+    client = _welcomed(remote)
+
+    devices = _say(remote, client, t='list_hardware', kind='a')[0]['devices']
+    assert devices == [{'name': 'alsa_output.usb', 'description': 'USB DAC', 'channels': ['FL', 'FR']}]
+
+    _say(remote, client, t='device_new', kind='a', nick='DAC', device='alsa_output.usb')
+    schema = remote.mixer.calls[0][1]
+    assert schema['name'] == 'alsa_output.usb' and schema['device_class'] == 'hardware'
+    assert schema['volume'] == [80, 80] and schema['selected_channels'] == [True, True]
+    assert _say(remote, client, t='device_new', kind='a', nick='DAC', device='gone')[0]['error'] == 'invalid'
+
+
+def test_editing_a_strip_keeps_what_the_phone_did_not_send(remote):
+    client = _welcomed(remote)
+    _say(remote, client, t='device_edit', type='a', id='2', nick='Boxes')
+    _say(remote, client, t='device_edit', type='vi', id='1', nick='Music', name='music')
+    hardware, virtual = remote.mixer.calls
+    assert hardware[:3] == ('apply_device_change', 'a', '2')
+    assert hardware[3]['name'] == 'speakers' and hardware[3]['nick'] == 'Boxes'
+    assert virtual[3]['name'] == 'music' and virtual[3]['channel_list'] == ['FL', 'FR']
+
+
+def test_the_phone_strips_cannot_be_edited_or_removed(remote):
+    client = _welcomed(remote)
+    assert _say(remote, client, t='device_remove', type='a', id='10')[0]['error'] == 'phone'
+    assert _say(remote, client, t='device_edit', type='a', id='10', nick='x')[0]['error'] == 'phone'
+    _say(remote, client, t='device_remove', type='b', id='1')
+    assert remote.mixer.calls == [('apply_device_remove', 'b', '1')]
+
+
+def test_the_state_has_what_the_other_controls_need(remote, config):
+    config.devices['vi']['1'].connections['a']['2'].use_loopback = True
+    config.devices['vi']['1'].connections['a']['2'].route_volume = 70
+    config.devices['a']['2'].primary = True
+    config.devices['b']['1'].effects.limiter.enabled = True
+    state = remote.snapshot()
+    strips = {(strip['type'], strip['id']): strip for strip in state['strips']}
+
+    assert strips[('vi', '1')]['route_settings']['a2'] == {'volume': 70, 'loopback': True}
+    assert strips[('a', '2')]['primary'] is True and strips[('a', '10')]['primary'] is False
+    assert strips[('vi', '1')]['can_default'] is True and strips[('hi', '1')]['can_default'] is False
+    assert strips[('b', '1')]['fx']['effects']['limiter']['enabled'] is True
+    assert len(strips[('b', '1')]['fx']['eq']['bands']) == 8
+    assert 'bypass' not in strips[('b', '1')]['fx']['effects']
+    assert state['targets']['sink_input'][0] == ['', '']
+    assert 'Main.monitor' in [name for _nick, name in state['targets']['source_output']]
+    assert 'Flat' in state['eq_presets'] and 'Voice' in state['fx_presets'] and 'Stereo' in state['channel_maps']
+
+
+def test_a_phone_waiting_for_an_answer_gets_one_also_when_it_fails(remote):
+    client = _welcomed(remote)
+    assert _say(remote, client, t='device_remove', type='vi', id='99')[0]['error'] == 'invalid'
+    assert _say(remote, client, t='device_edit', type='vi', id='99', nick='x')[0]['error'] == 'invalid'
+    assert _say(remote, client, t='device_new', kind='nope', nick='x')[0]['error'] == 'invalid'
+    assert _say(remote, client, t='list_hardware', kind='nope')[0]['devices'] == []
+
+    remote._hardware = mock.Mock(side_effect=OSError('busy'))
+    assert _say(remote, client, t='list_hardware', kind='a')[0]['devices'] == []
+    assert _say(remote, client, t='device_new', kind='a', nick='x', device='y')[0]['error'] == 'failed'
+    assert client in remote.clients
+
+
+def test_numbers_that_are_none_are_refused(remote):
+    client = _welcomed(remote)
+    remote.handle_line(client, b'{"t":"volume","type":"vi","id":"1","value":Infinity}')
+    remote.handle_line(client, b'{"t":"fx","type":"vi","id":"1","eq":{"preamp":NaN}}')
+    assert remote.mixer.calls == []
 
 
 def test_a_volume_is_kept_within_what_a_fader_can_do(remote):
