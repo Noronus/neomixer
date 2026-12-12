@@ -362,6 +362,8 @@ public final class MainActivity extends Activity implements Link.Listener {
         String key;
         String title;
         int color;
+        /** A section's strips can be added to from here: hi, vi, a or b */
+        String addKind;
         MixerState.Strip strip;
         MixerState.App app;
     }
@@ -379,7 +381,14 @@ public final class MainActivity extends Activity implements Link.Listener {
         int[] titles = tab == TAB_INPUTS
                 ? new int[] {R.string.section_hi, R.string.section_vi} : new int[] {R.string.section_a, R.string.section_b};
         for (int i = 0; i < types.length; i++) {
+            // A mixer that can make strips shows every section, so the first one can be added
             boolean first = true;
+            if (state.full) {
+                Item section = section(getString(titles[i]), Ui.colorOf(types[i]));
+                section.addKind = types[i];
+                items.add(section);
+                first = false;
+            }
             for (MixerState.Strip strip : state.strips) {
                 if (!strip.type.equals(types[i])) {
                     continue;
@@ -460,10 +469,7 @@ public final class MainActivity extends Activity implements Link.Listener {
             rows.clear();
             for (Item item : items) {
                 if (item.title != null) {
-                    TextView title = Ui.text(this, 11.5f, item.color, true);
-                    title.setText(item.title.toUpperCase());
-                    title.setLetterSpacing(0.1f);
-                    list.addView(title, margins(matchWrap(), 4, 14, 0, 6));
+                    list.addView(sectionTitle(item), margins(matchWrap(), 4, 8, 0, 2));
                 } else {
                     Row row = item.strip != null ? new StripRow(this, item.strip, outputs) : new AppRow(this, item.app);
                     rows.put(item.key, row);
@@ -492,11 +498,37 @@ public final class MainActivity extends Activity implements Link.Listener {
         for (Item item : items) {
             Row row = rows.get(item.key);
             if (row instanceof StripRow) {
-                ((StripRow) row).show(item.strip);
+                ((StripRow) row).show(item.strip, state);
             } else if (row instanceof AppRow) {
-                ((AppRow) row).show(item.app);
+                ((AppRow) row).show(item.app, state);
             }
         }
+    }
+
+    private View sectionTitle(Item item) {
+        LinearLayout line = new LinearLayout(this);
+        line.setGravity(Gravity.CENTER_VERTICAL);
+        line.setMinimumHeight(dp(40));
+        TextView title = Ui.text(this, 11.5f, item.color, true);
+        title.setText(item.title.toUpperCase());
+        title.setLetterSpacing(0.1f);
+        line.addView(title, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        if (item.addKind != null) {
+            TextView add = Ui.text(this, 22, item.color, false);
+            add.setText("+");
+            add.setGravity(Gravity.CENTER);
+            int description = item.addKind.equals("hi") ? R.string.add_hi : item.addKind.equals("vi") ? R.string.add_vi
+                    : item.addKind.equals("a") ? R.string.add_a : R.string.add_b;
+            add.setContentDescription(getString(description));
+            add.setOnClickListener(view -> {
+                MixerState state = link.state;
+                if (state != null) {
+                    Sheets.device(this, link, item.addKind, null, state);
+                }
+            });
+            line.addView(add, new LinearLayout.LayoutParams(dp(44), dp(40)));
+        }
+        return line;
     }
 
     private boolean askedTwice;
@@ -573,6 +605,8 @@ public final class MainActivity extends Activity implements Link.Listener {
         final TextView name;
         final TextView note;
         final TextView db;
+        final LinearLayout badges;
+        final TextView more;
         final FaderView fader;
         final TextView mute;
         private boolean muted;
@@ -594,11 +628,24 @@ public final class MainActivity extends Activity implements Link.Listener {
             name.setEllipsize(TextUtils.TruncateAt.END);
             top.addView(name, new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1));
             note = Ui.text(context, 12, Ui.DIM, false);
+            note.setSingleLine(true);
+            note.setEllipsize(TextUtils.TruncateAt.END);
+            note.setMaxWidth(dp(120));
             top.addView(note, margins(wrapWrap(), 8, 0, 0, 0));
+            badges = new LinearLayout(context);
+            badges.setGravity(Gravity.CENTER_VERTICAL);
+            top.addView(badges, margins(wrapWrap(), 6, 0, 0, 0));
             db = Ui.text(context, 13, Ui.DIM, false);
             db.setTypeface(Typeface.MONOSPACE);
             db.setGravity(Gravity.END);
-            top.addView(db, margins(new LayoutParams(dp(76), LayoutParams.WRAP_CONTENT), 8, 0, 2, 0));
+            top.addView(db, margins(new LayoutParams(dp(76), LayoutParams.WRAP_CONTENT), 4, 0, 0, 0));
+            more = Ui.text(context, 20, Ui.DIM, true);
+            more.setText("⋮");
+            more.setGravity(Gravity.CENTER);
+            more.setContentDescription(getString(R.string.more));
+            more.setOnClickListener(view -> onMore());
+            more.setVisibility(GONE);
+            top.addView(more, new LayoutParams(dp(36), dp(36)));
             addView(top, matchWrap());
 
             LinearLayout controls = new LinearLayout(context);
@@ -626,6 +673,21 @@ public final class MainActivity extends Activity implements Link.Listener {
         abstract void sendVolume(int volume);
 
         abstract void sendMute(boolean muted);
+
+        abstract void onMore();
+
+        /** A small label next to the name, tappable when "click" is given */
+        TextView badge(String text, int color, boolean filled) {
+            TextView badge = Ui.text(getContext(), 11.5f, filled ? 0xff0b1220 : color, true);
+            badge.setText(text);
+            badge.setGravity(Gravity.CENTER);
+            badge.setPadding(dp(7), dp(3), dp(7), dp(3));
+            badge.setBackground(filled ? Ui.rounded(getContext(), color, 6) : Ui.outlined(getContext(), Ui.STRIP_HIGH, color, 6));
+            LayoutParams params = wrapWrap();
+            params.setMargins(dp(4), 0, 0, 0);
+            badges.addView(badge, params);
+            return badge;
+        }
 
         void showLevels(int volume, boolean isMuted) {
             fader.showValue(volume);
@@ -662,13 +724,25 @@ public final class MainActivity extends Activity implements Link.Listener {
                     chip.setOn(!chip.on);
                     link.setRoute(this.strip, output, chip.on);
                 });
+                // Its own volume, as a right click on a route in the mixer
+                chip.setOnLongClickListener(view -> {
+                    MixerState state = link.state;
+                    MixerState.Strip current = state == null ? null : state.strip(output.type, output.id);
+                    if (state == null || !state.full || current == null) {
+                        return false;
+                    }
+                    Sheets.route(MainActivity.this, link, this.strip, current);
+                    return true;
+                });
                 chips.put(output.key(), chip);
                 routes.addView(chip);
             }
             addView(routes, margins(matchWrap(), 0, 8, 0, 0));
         }
 
-        void show(MixerState.Strip current) {
+        private String shownBadges = "";
+
+        void show(MixerState.Strip current, MixerState state) {
             strip = current;
             name.setText(current.tag.isEmpty() ? current.name : current.tag + "  " + current.name);
             name.setTextColor(current.present ? Ui.TEXT : Ui.FAINT);
@@ -681,7 +755,47 @@ public final class MainActivity extends Activity implements Link.Listener {
                 if (now - chip.tapped > SETTLE_MS && on != chip.on) {
                     chip.setOn(on);
                 }
+                MixerState.RouteSetting setting = current.routeSettings.get(entry.getKey());
+                chip.setOwnVolume(setting != null && setting.loopback ? setting.volume : -1);
             }
+            more.setVisibility(state.full ? VISIBLE : GONE);
+            showBadges(current, state.full);
+        }
+
+        /** ★ for the default device, FX lit while effects run and outlined while they are bypassed */
+        private void showBadges(MixerState.Strip current, boolean full) {
+            boolean fxOn = current.fxActive();
+            boolean fxSet = current.fxConfigured();
+            String wanted = "" + full + current.primary + current.hold + fxOn + fxSet;
+            if (wanted.equals(shownBadges)) {
+                return;
+            }
+            shownBadges = wanted;
+            badges.removeAllViews();
+            if (!full) {
+                return;
+            }
+            int color = Ui.colorOf(current.type);
+            if (current.primary) {
+                badge(current.hold ? "★ ⚲" : getString(R.string.default_badge), color, true)
+                        .setContentDescription(getString(R.string.is_default));
+            }
+            TextView fx = badge("FX", fxSet ? Ui.A : Ui.FAINT, fxOn);
+            fx.setContentDescription(getString(R.string.effects));
+            fx.setOnClickListener(view -> EffectsActivity.open(MainActivity.this, strip));
+            // As a right click on the mixer's FX button: all of them off, and on again
+            fx.setOnLongClickListener(view -> {
+                if (!strip.fxConfigured()) {
+                    return false;
+                }
+                link.setFx(strip, "bypass", strip.fxActive());
+                return true;
+            });
+        }
+
+        @Override
+        void onMore() {
+            Sheets.strip(MainActivity.this, link, strip);
         }
 
         @Override
@@ -703,14 +817,41 @@ public final class MainActivity extends Activity implements Link.Listener {
             this.app = app;
         }
 
-        void show(MixerState.App current) {
+        void show(MixerState.App current, MixerState state) {
             app = current;
             boolean offline = current.state.equals("offline");
             name.setText(current.name);
             name.setTextColor(offline ? Ui.FAINT : Ui.TEXT);
-            note.setText(current.state.equals("active") ? ""
-                    : getString(offline ? R.string.app_offline : R.string.app_idle));
+            String text = current.state.equals("active") ? ""
+                    : getString(offline ? R.string.app_offline : R.string.app_idle);
+            String device = deviceLabel(current, state);
+            if (device != null) {
+                text = text.isEmpty() ? "→ " + device : text + " · → " + device;
+            }
+            note.setText(text);
             showLevels(current.volume, current.mute);
+            more.setVisibility(state.full ? VISIBLE : GONE);
+        }
+
+        private String deviceLabel(MixerState.App current, MixerState state) {
+            if (current.device.isEmpty()) {
+                return null;
+            }
+            List<MixerState.Target> targets = state.targets.get(current.appType);
+            for (int i = 0; targets != null && i < targets.size(); i++) {
+                if (targets.get(i).name.equals(current.device)) {
+                    return targets.get(i).label;
+                }
+            }
+            return current.device;
+        }
+
+        @Override
+        void onMore() {
+            MixerState state = link.state;
+            if (state != null) {
+                Sheets.app(MainActivity.this, link, app, state);
+            }
         }
 
         @Override
@@ -727,13 +868,16 @@ public final class MainActivity extends Activity implements Link.Listener {
     /** A route of an input: the output's tag and name, lit while it plays there. */
     private final class RouteChip extends TextView {
         private final int color;
+        private final String label;
+        private int ownVolume = -1;
         boolean on;
         long tapped;
 
         RouteChip(Context context, MixerState.Strip output) {
             super(context);
             color = Ui.colorOf(output.type);
-            setText(output.tag + "  " + output.name);
+            label = output.tag + "  " + output.name;
+            setText(label);
             setTextSize(13);
             setTypeface(Typeface.DEFAULT_BOLD);
             setSingleLine(true);
@@ -743,6 +887,14 @@ public final class MainActivity extends Activity implements Link.Listener {
             setGravity(Gravity.CENTER);
             setPadding(dp(12), dp(7), dp(12), dp(7));
             setOn(false);
+        }
+
+        /** The route's own volume, -1 when it has none */
+        void setOwnVolume(int volume) {
+            if (volume != ownVolume) {
+                ownVolume = volume;
+                setText(volume < 0 ? label : label + "  " + Ui.db(volume));
+            }
         }
 
         void setOn(boolean isOn) {

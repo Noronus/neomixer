@@ -33,8 +33,9 @@ Carneiro. It imports your Pulsemeeter config on first start.
 - **A layout that holds up.** Strips share the window width and programs flow into a grid of their
   own, however many there are the faders stay put and nothing scrolls sideways.
 - **Starts at login**, from a switch in the settings, and keeps running in the tray when closed.
-- **Your phone is a remote, a speaker and a microphone.** An Android app moves the faders, mutes and routes
-  from the couch. With its audio on, the phone is an output to route anything to, and its microphone an input.
+- **Your phone is a remote, a speaker and a microphone.** An Android app does what the mixer's window does
+  from the couch: faders, mutes, routes, effects and EQ, the default device, where programs play, and adding
+  strips. With its audio on, the phone is an output to route anything to, and its microphone an input.
 
 ![Effects](docs/neomixer-eq.png)
 
@@ -95,7 +96,11 @@ connect.
 | | |
 |---|---|
 | Move a fader | Drag it, from anywhere on it: it moves by as much as your finger, and never jumps. Double tap for 0 dB |
-| Route an input | The **A1**, **B1**… buttons under its fader |
+| Route an input | The **A1**, **B1**… buttons under its fader. Hold one for that route's own volume |
+| Effects and EQ | **FX** next to a strip's name: every effect, EQ band and preset of the mixer's effects window. Hold **FX** to switch them all off and on again |
+| Default device, edit, remove | **⋮** on a strip. ★ next to the name marks the default |
+| Where a program plays or records | **⋮** on a program. A program that is not running can be forgotten there |
+| Add a strip | **+** next to a section's title |
 | Hear the PC on the phone, and send its microphone | **Start audio**. **Listen** and **Microphone** under it switch each direction |
 | Choose what the phone plays | Route inputs to the output **Phone**, or pick it as a program's output |
 | Use the phone's microphone | **Phone Mic** is a hardware input: route it to a virtual output and pick that in the program |
@@ -108,6 +113,9 @@ It needs PipeWire's RTP modules, which come with PipeWire on Arch, Fedora and De
 PC, allow TCP and UDP ports 47800 and 47801 from your network, with ufw:
 `sudo ufw allow from 192.168.0.0/16 to any port 47800:47801 proto tcp` and the same with `proto udp`.
 Nothing is encrypted, and a phone is only asked about once: use it on a network you trust.
+
+Only what belongs to the PC stays on the PC: the settings menu, hotkeys, a route's channel mapping, and the
+spectrum.
 
 To build the app yourself: `android/build.sh`, with a JDK and the Android SDK's build-tools. No Gradle needed.
 

@@ -2792,3 +2792,129 @@ def kde_hotkeys_after_reboot(d):
     _real_keys('ctrl', 'alt', 'n')
     yield 1.0
     d.check(_server_mute(device) is muted, 'and the keys do nothing')
+
+
+class _PhoneSocket:
+    '''What a phone would read, kept instead of sent.'''
+
+    def __init__(self):
+        self.sent = b''
+
+    def send(self, data):
+        self.sent += data
+        return len(data)
+
+    def close(self):
+        pass
+
+    def answers(self, kind):
+        import json
+        return [message for message in map(json.loads, self.sent.splitlines()) if message.get('t') == kind]
+
+
+def phone_controls_everything(d):
+    '''Everything the window does besides its own settings, asked for the way the phone app asks.'''
+    import json
+    import subprocess
+    from neomixer.controller.remote_controller import Client
+    from tests.integration.ui_driver import stream_device
+
+    remote = d.app.remote_controller
+    phone = Client(_PhoneSocket(), '127.0.0.1')
+    phone.authed, phone.name = True, 'Test phone'
+    remote.clients.append(phone)
+
+    def say(**message):
+        remote.handle_line(phone, json.dumps(message).encode())
+
+    state = remote.snapshot()
+    strips = {(strip['type'], strip['id']): strip for strip in state['strips']}
+    d.check(strips[('vi', '2')]['can_default'] and not strips[('a', '1')]['can_default'], 'the state says which strips can be the default')
+    d.check(len(strips[('vi', '2')]['fx']['eq']['bands']) == 8, 'the state has the EQ')
+
+    # A route's own volume
+    media = strip(d, 'vi', 'in media')
+    say(t='loopback', in_type='vi', in_id='2', out_type='a', out_id='1', value=True)
+    say(t='route_volume', in_type='vi', in_id='2', out_type='a', out_id='1', value=70)
+    yield 1.0
+    connection = media.device_model.connections['a']['1']
+    d.check(connection.use_loopback and connection.route_volume == 70, f'route volume: {connection}')
+    popover = media.connections_widgets['a'].widgets['1'].popover
+    d.check(popover.loopback_check.get_active() and popover.route_volume_scale.get_value() == 70, 'and the window shows it')
+    say(t='loopback', in_type='vi', in_id='2', out_type='a', out_id='1', value=False)
+    yield 0.6
+    d.check(not connection.use_loopback, 'own volume off again')
+
+    # The default device
+    say(t='primary', type='vi', id='2')
+    yield 0.5
+    d.check(_default('sink') == 'inmedia' and media.primary_widget.get_active(), f'made the default: {_default("sink")}')
+    say(t='hold', type='vi', id='2', value=True)
+    yield 0.3
+    d.check(media.device_model.hold_primary and media.hold_widget.get_active(), 'held as the default')
+    say(t='hold', type='vi', id='2', value=False)
+    say(t='primary', type='a', id='1')
+    yield 0.3
+    d.check(strip(d, 'a', 'headset').device_model.primary is None, 'hardware cannot be made the default')
+
+    # Where a program plays
+    d.play('Phoneapp', binary='phoneapp', freq=440)
+    yield 1.0
+    say(t='app_device', app_type='sink_input', key='phoneapp', device='indiscord')
+    yield 0.6
+    d.check(stream_device('Phoneapp') == 'indiscord', f'program moved: {stream_device("Phoneapp")}')
+    d.check(d.card('phoneapp').entry.known.device == 'indiscord', 'and remembered')
+    say(t='app_device', app_type='sink_input', key='phoneapp', device='nowhere')
+    yield 0.3
+    d.check(stream_device('Phoneapp') == 'indiscord', 'a device the selector does not have is ignored')
+    say(t='app_device', app_type='sink_input', key='phoneapp', device='')
+    yield 0.3
+    d.stop_players()
+    yield 0.8
+    say(t='app_forget', app_type='sink_input', key='phoneapp')
+    yield 0.3
+    d.check(d.card('phoneapp') is None, 'an offline program is forgotten')
+
+    # Effects
+    effects = dict(strips[('vi', '2')]['fx']['effects'])
+    effects['limiter'] = dict(effects['limiter'], enabled=True, ceiling=-3.0)
+    say(t='fx', type='vi', id='2', effects=effects)
+    say(t='preset', type='vi', id='2', kind='eq', name='Bass Boost')
+    yield 0.8
+    model = media.device_model
+    d.check(model.effects.limiter.enabled and model.effects.limiter.ceiling == -3.0, f'limiter on: {model.effects.limiter}')
+    d.check(model.eq.preset == 'Bass Boost' and model.eq.bands[0].gain == 7, 'EQ preset applied')
+    eq = model.eq.model_dump()
+    eq['enabled'], eq['bands'][1]['gain'] = True, -5.0
+    say(t='fx', type='vi', id='2', eq=eq)
+    say(t='fx', type='vi', id='2', bypass=True)
+    yield 0.8
+    d.check(model.eq.enabled and model.eq.bands[1].gain == -5.0, 'a band changed')
+    d.check(model.effects.bypass and not media.effects_button.has_css_class('eq-on'), 'all switched off at once')
+    running = subprocess.run(['pgrep', '-f', 'eq-inmedia'], capture_output=True).returncode == 0
+    d.check(running, 'the filter for it runs')
+    say(t='fx', type='vi', id='2', bypass=False)
+    say(t='preset', type='vi', id='2', kind='effects', name='All off')
+    say(t='fx', type='vi', id='2', eq=dict(eq, enabled=False))
+    yield 0.5
+
+    # Strips
+    say(t='list_hardware', kind='a')
+    # The sandbox's stand-ins for sound cards are no hardware: the window's own list is as empty
+    cards = [card['name'] for card in phone.sock.answers('hardware')[-1]['devices']]
+    d.check(cards == [card.name for card in d.ui.list_devices('a')], f'the sound cards are listed as in the window: {cards}')
+    say(t='device_new', kind='vi', nick='From phone', name='fromphone', channel_map='Stereo')
+    yield 1.0
+    d.check(phone.sock.answers('result')[-1]['ok'], 'a virtual input is made')
+    d.check('fromphone' in subprocess.check_output(['pactl', 'list', 'short', 'sinks'], text=True), 'and is in the sound server')
+    say(t='device_new', kind='vi', nick='Twice', name='fromphone')
+    d.check(phone.sock.answers('result')[-1]['error'] == 'name_taken', 'a name that is taken is refused')
+    new_id = next(id_ for id_, widget in d.content.device_box['vi'].widgets.items() if widget.device_model.name == 'fromphone')
+    say(t='device_edit', type='vi', id=new_id, nick='Renamed')
+    yield 1.0
+    d.check(d.content.device_box['vi'].widgets[new_id].device_model.nick == 'Renamed', 'renamed')
+    d.shot('phone_controls_everything')
+    say(t='device_remove', type='vi', id=new_id)
+    yield 1.0
+    d.check('fromphone' not in subprocess.check_output(['pactl', 'list', 'short', 'sinks'], text=True), 'and removed')
+    remote.clients.remove(phone)

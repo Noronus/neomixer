@@ -118,6 +118,7 @@ SCENARIOS = (
     ('demo_screenshot', 0),
     ('spectrum_and_clip', 0),
     ('double_click_resets_fader', 0),
+    ('phone_controls_everything', 0),
 )
 
 

@@ -62,6 +62,11 @@ final class Link {
         void onState(MixerState state);
     }
 
+    /** What the mixer answers to one question, on the main thread. */
+    interface Reply {
+        void onReply(JSONObject answer);
+    }
+
     private static Link instance;
 
     static synchronized Link get(Context context) {
@@ -78,6 +83,8 @@ final class Link {
     private final List<Listener> listeners = new CopyOnWriteArrayList<>();
     private final Object wake = new Object();
     private final Map<String, JSONObject> pending = new HashMap<>();
+    /** By the kind of answer: who waits for the next one. Main thread only. */
+    private final Map<String, Reply> replies = new HashMap<>();
 
     // Read on the main thread
     Status status = Status.SEARCHING;
@@ -168,6 +175,78 @@ final class Link {
 
     void setAppMute(MixerState.App app, boolean mute) {
         send(message("app_mute").put("app_type", app.appType).put("key", app.key).put("value", mute));
+    }
+
+    void setPrimary(MixerState.Strip strip) {
+        send(message("primary").put("type", strip.type).put("id", strip.id));
+    }
+
+    void setHold(MixerState.Strip strip, boolean hold) {
+        send(message("hold").put("type", strip.type).put("id", strip.id).put("value", hold));
+    }
+
+    private static Message route(String kind, MixerState.Strip input, MixerState.Strip output) {
+        return message(kind).put("in_type", input.type).put("in_id", input.id).put("out_type", output.type).put("out_id", output.id);
+    }
+
+    void setRouteVolume(MixerState.Strip input, MixerState.Strip output, int volume) {
+        coalesce("r" + input.key() + output.key(), route("route_volume", input, output).put("value", volume));
+    }
+
+    void setLoopback(MixerState.Strip input, MixerState.Strip output, boolean on) {
+        send(route("loopback", input, output).put("value", on));
+    }
+
+    void setAppDevice(MixerState.App app, String device) {
+        send(message("app_device").put("app_type", app.appType).put("key", app.key).put("device", device));
+    }
+
+    void forgetApp(MixerState.App app) {
+        send(message("app_forget").put("app_type", app.appType).put("key", app.key));
+    }
+
+    /** "part" is bypass, eq or effects, "value" what it becomes as a whole */
+    void setFx(MixerState.Strip strip, String part, Object value) {
+        coalesce("f" + part + strip.key(), message("fx").put("type", strip.type).put("id", strip.id).put(part, value));
+    }
+
+    void applyPreset(MixerState.Strip strip, String kind, String name) {
+        send(message("preset").put("type", strip.type).put("id", strip.id).put("kind", kind).put("name", name));
+    }
+
+    /** The sound cards there are for a hardware strip, "kind" a or hi. */
+    void listHardware(String kind, Reply reply) {
+        ask("hardware", message("list_hardware").put("kind", kind), reply);
+    }
+
+    /** "fields" are what the strip is made from: nick, and name and channel_map or device */
+    void newDevice(String kind, JSONObject fields, Reply reply) {
+        Message message = message("device_new").put("kind", kind);
+        copy(fields, message);
+        ask("result", message, reply);
+    }
+
+    void editDevice(MixerState.Strip strip, JSONObject fields, Reply reply) {
+        Message message = message("device_edit").put("type", strip.type).put("id", strip.id);
+        copy(fields, message);
+        ask("result", message, reply);
+    }
+
+    void removeDevice(MixerState.Strip strip, Reply reply) {
+        ask("result", message("device_remove").put("type", strip.type).put("id", strip.id), reply);
+    }
+
+    private static void copy(JSONObject from, Message to) {
+        for (java.util.Iterator<String> keys = from.keys(); keys.hasNext(); ) {
+            String key = keys.next();
+            to.put(key, from.opt(key));
+        }
+    }
+
+    /** Main thread only. A question asked again before its answer came replaces the first. */
+    private void ask(String answerKind, JSONObject message, Reply reply) {
+        replies.put(answerKind, reply);
+        send(message);
     }
 
     /**
@@ -376,6 +455,16 @@ final class Link {
                         }
                     });
                     break;
+                case "result":
+                case "hardware":
+                    String kind = message.optString("t");
+                    main.post(() -> {
+                        Reply reply = replies.remove(kind);
+                        if (reply != null) {
+                            reply.onReply(message);
+                        }
+                    });
+                    break;
                 case "audio":
                     boolean on = message.optBoolean("on");
                     int port = message.optInt("mic_port");
@@ -486,6 +575,19 @@ final class Link {
     }
 
     private void closeSocket() {
+        // Who waited for an answer gets none on this connection: the dialog is let go of
+        main.post(() -> {
+            for (Reply reply : new ArrayList<>(replies.values())) {
+                JSONObject failed = new JSONObject();
+                try {
+                    failed.put("ok", false).put("error", "failed");
+                } catch (JSONException ignored) {
+                    // constant keys
+                }
+                reply.onReply(failed);
+            }
+            replies.clear();
+        });
         Socket connection = socket;
         socket = null;
         out = null;
